@@ -36,7 +36,7 @@ use serde::Deserialize;
 use crate::{
     config::{
         AppConfig, BranchConfig, ConfigStore, ProjectConfig, ProjectType, RepoConfig, TargetFormat,
-        TargetSpec,
+        TargetSpec, WorktreeCommentRule,
     },
     git::{
         BranchNameOption, GitCancellation, RerootMode, collect_all_branch_git_scope_contexts,
@@ -1204,6 +1204,7 @@ struct WtProjectContext {
     worktree_root: Option<String>,
     custom_main_branch: Option<String>,
     comfygitflow_enabled: bool,
+    worktree_rules: Vec<WorktreeCommentRule>,
 }
 
 fn load_wt_project_context() -> Result<WtProjectContext> {
@@ -1229,6 +1230,7 @@ fn load_wt_project_context() -> Result<WtProjectContext> {
         worktree_root,
         custom_main_branch,
         comfygitflow_enabled,
+        worktree_rules: project.worktree_rules.clone(),
     })
 }
 
@@ -1238,6 +1240,7 @@ fn run_wt_new_command() -> Result<()> {
         &ctx.project_name,
         &ctx.project_root,
         ctx.worktree_root.as_deref(),
+        &ctx.worktree_rules,
     )
 }
 
@@ -1249,6 +1252,7 @@ fn run_wt_end_command() -> Result<()> {
             ctx.worktree_root.as_deref(),
             ctx.custom_main_branch.as_deref(),
             ctx.comfygitflow_enabled,
+            &ctx.worktree_rules,
             cancel,
         )
     })
@@ -1262,6 +1266,7 @@ fn run_wt_end_local_command() -> Result<()> {
             ctx.worktree_root.as_deref(),
             ctx.custom_main_branch.as_deref(),
             ctx.comfygitflow_enabled,
+            &ctx.worktree_rules,
             cancel,
         )
     })
