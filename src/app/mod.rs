@@ -47,6 +47,7 @@ mod help_context;
 mod overview;
 mod project_settings;
 mod ps_alias;
+mod ps_worktrees;
 mod render;
 mod ui_settings;
 
