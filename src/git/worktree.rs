@@ -333,10 +333,10 @@ pub(crate) fn run_wt_new(
 
 /// `cg wt end` — merge worktree branch back to the main worktree via a PR/MR.
 ///
-/// Creates a PR/MR from the worktree branch, merges it via the forge (GitHub/
-/// GitLab), then syncs the target branch in the main worktree.  After the
-/// merge, config paths are restored and the user is offered worktree/branch
-/// cleanup.
+/// Restores main-relative config paths on the worktree branch first, then
+/// creates a PR/MR from it, merges it via the forge (GitHub/GitLab), and
+/// syncs the target branch in the main worktree.  The user is then offered
+/// worktree/branch cleanup.
 pub(crate) fn run_wt_end(
     _project_root: &Path,
     _worktree_root: Option<&str>,
@@ -387,7 +387,34 @@ pub(crate) fn run_wt_end(
     println!("  Worktree branch: \x1b[33m{current_branch}\x1b[0m");
     println!();
 
-    // Step 1: Create the PR/MR from the worktree.
+    // Step 1: Restore main-relative config paths on the worktree branch
+    // BEFORE merging.  `cg wt new` rewrites external relative paths so they
+    // resolve from the worktree's location; restoring them on the branch
+    // first means the merged result is already correct for the main
+    // worktree — and the branch stays usable there if the user keeps working
+    // on it after the worktree is removed.
+    println!("Restoring config paths on \x1b[33m{current_branch}\x1b[0m before merge...");
+    let restore = restore_paths_on_worktree_branch(
+        &main_root,
+        &worktree_toplevel,
+        &worktree_path,
+        cancel.clone(),
+    )?;
+    if !matches!(restore, WorktreeRestore::Nothing) {
+        println!("Pushing restored config paths on \x1b[33m{current_branch}\x1b[0m...");
+        if let Err(error) = run_git_checked_with_cancel(&worktree_path, &["push"], cancel.clone()) {
+            // The push failed, so a restore commit created by this run is
+            // still local-only: drop it so the worktree keeps its
+            // worktree-relative paths for a later retry.
+            if matches!(restore, WorktreeRestore::Created) {
+                rollback_restore_commit(&worktree_path, cancel.clone());
+            }
+            return Err(error);
+        }
+        println!();
+    }
+
+    // Step 2: Create the PR/MR from the worktree.
     println!("Creating PR/MR from worktree branch \x1b[33m{current_branch}\x1b[0m...");
     let created_pr = crate::git::run_pr_and_capture(
         &worktree_path,
@@ -408,7 +435,7 @@ pub(crate) fn run_wt_end(
     );
     println!();
 
-    // Step 2: Merge the PR/MR via the forge (remote merge only — no local
+    // Step 3: Merge the PR/MR via the forge (remote merge only — no local
     // checkout, which would fail in a linked worktree if the target branch
     // is already checked out in the main worktree).
     println!(
@@ -419,7 +446,7 @@ pub(crate) fn run_wt_end(
     let merge_result =
         crate::git::merge_pull_request_remote_only(&worktree_path, forge, created_pr.number)?;
 
-    // Step 3: Sync the target branch in the MAIN worktree.
+    // Step 4: Sync the target branch in the MAIN worktree.
     println!();
     println!(
         "Syncing \x1b[33m{}\x1b[0m in the main worktree...",
@@ -435,29 +462,6 @@ pub(crate) fn run_wt_end(
         crate::git::fetch_configured_remotes(&main_root_str, &configured_remotes, cancel.clone())?;
     crate::git::switch_to_existing_branch_after_merge(&main_root_str, &merge_result.target_branch)?;
     crate::git::sync_current_branch(&main_root_str, &fetched_remotes, cancel.clone())?;
-
-    // Step 4: Restore config paths in the main worktree.
-    let restored = crate::git::restore_paths_after_merge(&main_root, &worktree_toplevel)
-        .unwrap_or_else(|err| {
-            eprintln!(
-                "\x1b[33mwarning: failed to restore config paths after merge: {}\x1b[0m",
-                err
-            );
-            0
-        });
-    if restored > 0 {
-        run_git_checked_with_cancel(&main_root_str, &["add", "-A"], cancel.clone())?;
-        run_git_checked_with_cancel(
-            &main_root_str,
-            &[
-                "commit",
-                "-m",
-                "chore: restore relative paths after worktree merge",
-            ],
-            cancel.clone(),
-        )?;
-        println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
-    }
 
     // Step 5: Delete the local source branch if policy says so.
     if merge_result.delete_local_after_merge {
@@ -525,6 +529,11 @@ pub(crate) fn run_wt_end(
     } else {
         println!();
         println!("Worktree kept at \x1b[33m{worktree_path}\x1b[0m");
+        if !matches!(restore, WorktreeRestore::Nothing) {
+            println!(
+                "  \x1b[2mConfig paths on the branch are relative to the main worktree location.\x1b[0m"
+            );
+        }
     }
 
     println!();
@@ -532,7 +541,8 @@ pub(crate) fn run_wt_end(
 }
 
 /// `cg wt end local` — merge worktree branch back to main worktree via a local
-/// merge (no PR/MR).  Optionally remove the worktree and delete the branch.
+/// merge (no PR/MR).  Config paths are restored on the branch before merging.
+/// Optionally remove the worktree and delete the branch.
 pub(crate) fn run_wt_end_local(
     _project_root: &Path,
     _worktree_root: Option<&str>,
@@ -624,6 +634,20 @@ pub(crate) fn run_wt_end_local(
         );
     }
 
+    // Restore main-relative config paths on the worktree branch BEFORE
+    // merging: the restore commit is merged along with the branch, so the
+    // merged result is already correct for the main worktree — and the
+    // branch stays usable there if the user keeps working on it after the
+    // worktree is removed.
+    println!("Restoring config paths on \x1b[33m{current_branch}\x1b[0m before merge...");
+    let restore = restore_paths_on_worktree_branch(
+        &main_root,
+        &worktree_toplevel,
+        &worktree_path,
+        cancel.clone(),
+    )?;
+    println!();
+
     // Switch to the main worktree and merge
     println!("Switching to main worktree to merge...");
     run_git_checked_with_cancel(
@@ -644,32 +668,6 @@ pub(crate) fn run_wt_end_local(
             println!();
             println!("\x1b[32mMerge successful.\x1b[0m");
             println!();
-
-            // Restore relative paths in config files that were adjusted for
-            // the worktree.  The merged files contain worktree-relative paths
-            // which must be recomputed relative to the main worktree.
-            let restored = crate::git::restore_paths_after_merge(&main_root, &worktree_toplevel)
-                .unwrap_or_else(|err| {
-                    eprintln!(
-                        "\x1b[33mwarning: failed to restore config paths after merge: {}\x1b[0m",
-                        err
-                    );
-                    0
-                });
-            if restored > 0 {
-                run_git_checked_with_cancel(&main_root_str, &["add", "-A"], cancel.clone())?;
-                run_git_checked_with_cancel(
-                    &main_root_str,
-                    &[
-                        "commit",
-                        "-m",
-                        "chore: restore relative paths after worktree merge",
-                    ],
-                    cancel.clone(),
-                )?;
-                println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
-                println!();
-            }
         }
         Err(error) => {
             // List conflicted files before aborting so the user knows what
@@ -686,6 +684,11 @@ pub(crate) fn run_wt_end_local(
                 &["checkout", current_branch],
                 cancel.clone(),
             );
+            // Drop the pre-merge restore commit so the worktree keeps its
+            // worktree-relative paths while the merge is unresolved.
+            if matches!(restore, WorktreeRestore::Created) {
+                rollback_restore_commit(&worktree_path, cancel.clone());
+            }
 
             println!();
             println!("\x1b[31mMerge failed: {error}\x1b[0m");
@@ -749,10 +752,93 @@ pub(crate) fn run_wt_end_local(
     } else {
         println!();
         println!("Worktree kept at \x1b[33m{worktree_path}\x1b[0m");
+        if !matches!(restore, WorktreeRestore::Nothing) {
+            println!(
+                "  \x1b[2mConfig paths on the branch are relative to the main worktree location.\x1b[0m"
+            );
+        }
     }
 
     println!();
     Ok(())
+}
+
+/// Commit message of the pre-merge config-path restore commit created on the
+/// worktree branch.  Also used to recognise a restore commit left at the
+/// branch tip by a previous `cg wt end` run, so retries stay idempotent.
+const RESTORE_PATHS_COMMIT_MESSAGE: &str = "chore: restore relative paths before worktree merge";
+
+/// Result of [`restore_paths_on_worktree_branch`].
+enum WorktreeRestore {
+    /// No worktree-relative paths were found; nothing was committed.
+    Nothing,
+    /// A restore commit was created during this run.
+    Created,
+    /// The branch tip already is the restore commit from a previous run.
+    AlreadyPresent,
+}
+
+/// Restores main-relative config paths on the worktree branch BEFORE merging.
+///
+/// `cg wt new` rewrites external relative paths in config files so they
+/// resolve from the worktree's location.  Restoring them on the branch before
+/// the merge means the merged result is already correct for the main
+/// worktree — no post-merge fixup commit needed — and the branch stays
+/// usable from the main worktree if the user keeps working on it after the
+/// worktree is removed.
+fn restore_paths_on_worktree_branch(
+    main_root: &Path,
+    worktree_toplevel: &Path,
+    worktree_path: &str,
+    cancel: Option<GitCancellation>,
+) -> Result<WorktreeRestore> {
+    // A restore commit left at the branch tip by a previous run means the
+    // paths are already restored — running the restore again would mangle
+    // them.
+    let head_subject =
+        run_git_checked_with_cancel(worktree_path, &["log", "-1", "--pretty=%s"], cancel.clone())
+            .unwrap_or_default();
+    if head_subject.trim() == RESTORE_PATHS_COMMIT_MESSAGE {
+        return Ok(WorktreeRestore::AlreadyPresent);
+    }
+
+    let restored = crate::git::restore_paths_before_merge(main_root, worktree_toplevel)
+        .unwrap_or_else(|err| {
+            eprintln!(
+                "\x1b[33mwarning: failed to restore config paths before merge: {}\x1b[0m",
+                err
+            );
+            0
+        });
+    if restored == 0 {
+        return Ok(WorktreeRestore::Nothing);
+    }
+
+    run_git_checked_with_cancel(worktree_path, &["add", "-A"], cancel.clone())?;
+    // Paths can recompute to the same values (e.g. the worktree sits at the
+    // same depth as the main worktree) — skip the commit when nothing
+    // actually changed.
+    let staged = run_git_checked_with_cancel(
+        worktree_path,
+        &["diff", "--cached", "--name-only"],
+        cancel.clone(),
+    )?;
+    if staged.trim().is_empty() {
+        return Ok(WorktreeRestore::Nothing);
+    }
+    run_git_checked_with_cancel(
+        worktree_path,
+        &["commit", "-m", RESTORE_PATHS_COMMIT_MESSAGE],
+        cancel.clone(),
+    )?;
+    println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
+    Ok(WorktreeRestore::Created)
+}
+
+/// Undoes a restore commit created by this run (used when the push or merge
+/// fails afterwards), so the worktree keeps its worktree-relative paths.
+fn rollback_restore_commit(worktree_path: &str, cancel: Option<GitCancellation>) {
+    let _ = run_git_checked_with_cancel(worktree_path, &["reset", "--hard", "HEAD^"], cancel);
 }
 
 /// `cg wt list` — list all worktrees for the current project.
