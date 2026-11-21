@@ -15,6 +15,7 @@ use crossterm::{
 };
 
 use crate::cli::best_effort_canonicalize;
+use crate::config::WorktreeCommentRule;
 use crate::git::{GitCancellation, run_git_checked, run_git_checked_with_cancel};
 
 // ---------------------------------------------------------------------------
@@ -256,6 +257,7 @@ pub(crate) fn run_wt_new(
     project_name: &str,
     project_root: &Path,
     worktree_root: Option<&str>,
+    comment_rules: &[WorktreeCommentRule],
 ) -> Result<()> {
     println!();
     println!("\x1b[36mCreate a new worktree for {project_name}\x1b[0m");
@@ -309,13 +311,33 @@ pub(crate) fn run_wt_new(
             );
             0
         });
-    if adjusted > 0 {
+    // Apply worktree comment rules (e.g. uncomment a `[workspace]` block that
+    // must stay commented on main).
+    let toggled = crate::git::apply_worktree_comment_rules(
+        &wt_path,
+        comment_rules,
+        crate::git::WorktreeCommentMode::Create,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("\x1b[33mwarning: failed to apply worktree comment rules: {err}\x1b[0m");
+        0
+    });
+
+    if adjusted > 0 || toggled > 0 {
         run_git_checked(&wt_path_display, &["add", "-A"])?;
-        run_git_checked(
-            &wt_path_display,
-            &["commit", "-m", "chore: adjust relative paths for worktree"],
-        )?;
-        println!("  Adjusted \x1b[33m{adjusted}\x1b[0m relative path(s) in config files.");
+        let message = match (adjusted > 0, toggled > 0) {
+            (true, true) => "chore: adjust worktree config (paths and comment rules)",
+            (true, false) => "chore: adjust relative paths for worktree",
+            (false, true) => "chore: apply worktree comment rules",
+            (false, false) => unreachable!(),
+        };
+        run_git_checked(&wt_path_display, &["commit", "-m", message])?;
+        if adjusted > 0 {
+            println!("  Adjusted \x1b[33m{adjusted}\x1b[0m relative path(s) in config files.");
+        }
+        if toggled > 0 {
+            println!("  Toggled \x1b[33m{toggled}\x1b[0m commented line(s) via worktree rules.");
+        }
     }
 
     println!();
@@ -342,6 +364,7 @@ pub(crate) fn run_wt_end(
     _worktree_root: Option<&str>,
     custom_main_branch: Option<&str>,
     comfygitflow_enabled: bool,
+    comment_rules: &[WorktreeCommentRule],
     cancel: Option<GitCancellation>,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
@@ -398,6 +421,7 @@ pub(crate) fn run_wt_end(
         &main_root,
         &worktree_toplevel,
         &worktree_path,
+        comment_rules,
         cancel.clone(),
     )?;
     if !matches!(restore, WorktreeRestore::Nothing) {
@@ -548,6 +572,7 @@ pub(crate) fn run_wt_end_local(
     _worktree_root: Option<&str>,
     _custom_main_branch: Option<&str>,
     _comfygitflow_enabled: bool,
+    comment_rules: &[WorktreeCommentRule],
     cancel: Option<GitCancellation>,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
@@ -644,6 +669,7 @@ pub(crate) fn run_wt_end_local(
         &main_root,
         &worktree_toplevel,
         &worktree_path,
+        comment_rules,
         cancel.clone(),
     )?;
     println!();
@@ -763,10 +789,14 @@ pub(crate) fn run_wt_end_local(
     Ok(())
 }
 
-/// Commit message of the pre-merge config-path restore commit created on the
-/// worktree branch.  Also used to recognise a restore commit left at the
-/// branch tip by a previous `cg wt end` run, so retries stay idempotent.
-const RESTORE_PATHS_COMMIT_MESSAGE: &str = "chore: restore relative paths before worktree merge";
+/// Commit message of the pre-merge restore commit created on the worktree
+/// branch (config paths + comment-rule inverses).  Also used to recognise a
+/// restore commit left at the branch tip by a previous `cg wt end` run, so
+/// retries stay idempotent.
+const RESTORE_COMMIT_MESSAGE: &str = "chore: restore worktree config before merge";
+/// Message used by earlier builds — still recognised so a commit created by
+/// them makes a retry skip the restore instead of mangling the paths.
+const RESTORE_COMMIT_MESSAGE_LEGACY: &str = "chore: restore relative paths before worktree merge";
 
 /// Result of [`restore_paths_on_worktree_branch`].
 enum WorktreeRestore {
@@ -790,6 +820,7 @@ fn restore_paths_on_worktree_branch(
     main_root: &Path,
     worktree_toplevel: &Path,
     worktree_path: &str,
+    comment_rules: &[WorktreeCommentRule],
     cancel: Option<GitCancellation>,
 ) -> Result<WorktreeRestore> {
     // A restore commit left at the branch tip by a previous run means the
@@ -798,7 +829,8 @@ fn restore_paths_on_worktree_branch(
     let head_subject =
         run_git_checked_with_cancel(worktree_path, &["log", "-1", "--pretty=%s"], cancel.clone())
             .unwrap_or_default();
-    if head_subject.trim() == RESTORE_PATHS_COMMIT_MESSAGE {
+    let head_subject = head_subject.trim();
+    if head_subject == RESTORE_COMMIT_MESSAGE || head_subject == RESTORE_COMMIT_MESSAGE_LEGACY {
         return Ok(WorktreeRestore::AlreadyPresent);
     }
 
@@ -810,7 +842,18 @@ fn restore_paths_on_worktree_branch(
             );
             0
         });
-    if restored == 0 {
+    // Apply the inverse of the worktree comment rules so the merged content
+    // matches the main worktree state.
+    let toggled = crate::git::apply_worktree_comment_rules(
+        worktree_toplevel,
+        comment_rules,
+        crate::git::WorktreeCommentMode::End,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("\x1b[33mwarning: failed to restore worktree comment rules: {err}\x1b[0m");
+        0
+    });
+    if restored == 0 && toggled == 0 {
         return Ok(WorktreeRestore::Nothing);
     }
 
@@ -828,10 +871,15 @@ fn restore_paths_on_worktree_branch(
     }
     run_git_checked_with_cancel(
         worktree_path,
-        &["commit", "-m", RESTORE_PATHS_COMMIT_MESSAGE],
+        &["commit", "-m", RESTORE_COMMIT_MESSAGE],
         cancel.clone(),
     )?;
-    println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
+    if restored > 0 {
+        println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
+    }
+    if toggled > 0 {
+        println!("  Toggled \x1b[33m{toggled}\x1b[0m commented line(s) via worktree rules.");
+    }
     Ok(WorktreeRestore::Created)
 }
 
