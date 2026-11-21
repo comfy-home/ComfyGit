@@ -14,7 +14,7 @@
 //! resolve to the same absolute target from the new file location.
 //!
 //! Used by `cg wt new` (forward adjustment) and `cg wt end` (reverse
-//! restoration after merge).
+//! restoration before merge).
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -486,21 +486,23 @@ pub(crate) fn adjust_paths_for_worktree(
     Ok(total)
 }
 
-/// Restores relative paths in all tracked config files inside the main
-/// worktree at `project_root`, recomputing them relative to the main location.
+/// Restores relative paths in all tracked config files inside the worktree at
+/// `worktree_root`, recomputing them relative to the main worktree location.
 ///
-/// Called after merging a worktree branch back into main — the merged files
-/// contain worktree-relative paths that must be restored to main-relative.
-pub(crate) fn restore_paths_after_merge(
+/// Called before merging a worktree branch back into main — the worktree's
+/// config files contain worktree-relative paths that must be restored to
+/// main-relative so the merged result is already correct for the main
+/// worktree and the branch stays usable there afterwards.
+pub(crate) fn restore_paths_before_merge(
     project_root: &Path,
     worktree_root: &Path,
 ) -> Result<usize> {
-    let project_root_str = project_root.display().to_string();
-    let files = list_config_files(&project_root_str)?;
+    let worktree_root_str = worktree_root.display().to_string();
+    let files = list_config_files(&worktree_root_str)?;
     let mut total = 0usize;
     for rel in &files {
-        let main_file = project_root.join(rel);
         let worktree_file = worktree_root.join(rel);
+        let main_file = project_root.join(rel);
         let resolve_dir = worktree_file
             .parent()
             .context("config file has no parent directory")?;
@@ -509,16 +511,22 @@ pub(crate) fn restore_paths_after_merge(
             .context("config file has no parent directory")?;
         let kind = ConfigFileKind::from_path(rel).context("unreachable: kind already checked")?;
         let count = if kind.is_toml() {
-            adjust_toml_paths(&main_file, resolve_dir, recompute_dir, project_root)
+            adjust_toml_paths(&worktree_file, resolve_dir, recompute_dir, project_root)
         } else {
-            adjust_json_paths(&main_file, resolve_dir, recompute_dir, project_root, kind)
+            adjust_json_paths(
+                &worktree_file,
+                resolve_dir,
+                recompute_dir,
+                project_root,
+                kind,
+            )
         };
         match count {
             Ok(c) => total += c,
             Err(e) => {
                 eprintln!(
                     "\x1b[33mwarning: failed to restore {}: {}\x1b[0m",
-                    main_file.display(),
+                    worktree_file.display(),
                     e
                 );
             }
@@ -822,6 +830,66 @@ comfy-foo = { path = "../../../crates/foo" }
         let _ = adjust_toml_paths(&main_file, resolve_dir, recompute_dir, &project_root).unwrap();
         let restored = fs::read_to_string(&main_file).unwrap();
         assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn test_restore_paths_before_merge_roundtrip() {
+        let dir = tempdir().unwrap();
+        let project_root = dir.join("project");
+        let worktree_root = dir.join("wt").join("branch");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::create_dir_all(dir.join("crates/foo")).unwrap();
+
+        let project_root_str = project_root.display().to_string();
+        run_git_checked(&project_root_str, &["init"]).unwrap();
+        let cargo = "[dependencies]\ncomfy-foo = { path = \"../crates/foo\" }\n";
+        fs::write(project_root.join("Cargo.toml"), cargo).unwrap();
+        run_git_checked(&project_root_str, &["add", "-A"]).unwrap();
+        run_git_checked(
+            &project_root_str,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        // Linked worktree one level deeper than the main worktree.
+        run_git_checked(
+            &project_root_str,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat",
+                &worktree_root.display().to_string(),
+            ],
+        )
+        .unwrap();
+
+        let project_root = fs::canonicalize(&project_root).unwrap();
+        let worktree_root = fs::canonicalize(&worktree_root).unwrap();
+
+        // Forward adjustment rewrites the path for the worktree location.
+        assert!(adjust_paths_for_worktree(&project_root, &worktree_root).unwrap() > 0);
+        let worktree_file = worktree_root.join("Cargo.toml");
+        assert!(
+            fs::read_to_string(&worktree_file)
+                .unwrap()
+                .contains("../../crates/foo")
+        );
+
+        // Pre-merge restore rewrites it back for the main location.
+        assert_eq!(
+            restore_paths_before_merge(&project_root, &worktree_root).unwrap(),
+            1
+        );
+        assert_eq!(fs::read_to_string(&worktree_file).unwrap(), cargo);
     }
 
     // Helper: tempdir without pulling in a crate.
