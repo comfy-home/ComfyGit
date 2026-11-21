@@ -28,7 +28,6 @@ use crate::{
 use super::{
     App, BROWSE_BUTTON_WIDTH, HitAction, HitTarget, normalize_path_for_repo_root,
     project_settings::{ProjectSettingsFocus, ProjectSettingsRow, ProjectSettingsState},
-    visible_field_width,
 };
 
 const WT_RULE_ADD_BUTTON_WIDTH: u16 = 12;
@@ -203,7 +202,7 @@ fn render_rule_row(
     };
     let file_value = entry
         .file_path
-        .display_line_with_width(file_focused, visible_field_width(row[0].width, false));
+        .display_line_with_width(file_focused, inner_field_width(row[0].width));
     frame.render_widget(Paragraph::new(file_value).block(file_block), file_area);
 
     let browse_area = center_vertically(row[2], cell_height);
@@ -248,7 +247,7 @@ fn render_rule_row(
     };
     let lines_value = entry
         .lines
-        .display_line_with_width(lines_focused, visible_field_width(row[6].width, false));
+        .display_line_with_width(lines_focused, inner_field_width(row[6].width));
     frame.render_widget(Paragraph::new(lines_value).block(lines_block), lines_area);
 
     let delete_area = center_vertically(row[8], cell_height);
@@ -352,6 +351,12 @@ pub(crate) fn set_worktree_rule_file_from_browse(
     if let Some(entry) = state.worktree_rules.get_mut(index as usize) {
         entry.file_path.set_value(value);
     }
+}
+
+/// Inner width of a bordered field cell (unlike `visible_field_width`, which
+/// additionally subtracts a form-label column these cells don't have).
+fn inner_field_width(cell_width: u16) -> usize {
+    cell_width.saturating_sub(2).max(1) as usize
 }
 
 fn control_inset(area: Rect) -> Rect {
