@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use crossterm::{
+    cursor::{MoveTo, MoveToColumn},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal::{disable_raw_mode, enable_raw_mode},
+    execute, queue,
+    style::Print,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size},
 };
 
 use crate::cli::best_effort_canonicalize;
@@ -1118,11 +1121,11 @@ pub(crate) fn run_wt_remove(project_root: &str) -> Result<()> {
     Ok(())
 }
 
-/// `cg wt cd` — interactive picker that prints the selected worktree path.
+/// `cg wt cd` — arrow-key picker that prints the selected worktree path.
 /// Used by shell integration to cd into the selected worktree.
 ///
-/// All picker output goes to stderr and only the chosen path goes to stdout,
-/// so the prompt stays visible when stdout is captured (`cd "$(cg wt cd)"`).
+/// The picker renders on stderr and only the chosen path goes to stdout, so
+/// the prompt stays visible when stdout is captured (`cd "$(cg wt cd)"`).
 pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
     let worktrees = list_worktrees(project_root)?;
 
@@ -1130,9 +1133,73 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
         bail!("no worktrees found for this project");
     }
 
-    eprintln!();
-    eprintln!("\x1b[36mSelect a worktree to cd into:\x1b[0m");
-    eprintln!();
+    let index = prompt_worktree_selection(&worktrees)?;
+    println!("{}", worktrees[index].path);
+    Ok(())
+}
+
+/// Arrow-key picker over `worktrees`, rendered on stderr.  Returns the index
+/// of the selected entry.  Enter selects, Esc/Ctrl+C cancels.
+fn prompt_worktree_selection(worktrees: &[WorktreeInfo]) -> Result<usize> {
+    let raw_mode = TerminalRawModeGuard::enter()?;
+    let mut selected = 0usize;
+
+    loop {
+        render_worktree_selection_ui(worktrees, selected)?;
+
+        let Event::Key(key) = event::read().context("failed to read worktree selection input")?
+        else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+
+        match key.code {
+            KeyCode::Up => {
+                selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                selected = (selected + 1).min(worktrees.len() - 1);
+            }
+            KeyCode::Enter => {
+                drop(raw_mode);
+                eprintln!();
+                return Ok(selected);
+            }
+            KeyCode::Esc => {
+                drop(raw_mode);
+                eprintln!();
+                bail!("cancelled by user");
+            }
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                drop(raw_mode);
+                eprintln!();
+                bail!("cancelled by user");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render_worktree_selection_ui(worktrees: &[WorktreeInfo], selected: usize) -> Result<()> {
+    let mut stderr = io::stderr();
+    let (mut terminal_width, _) = size().unwrap_or((80, 24));
+    if terminal_width == 0 {
+        terminal_width = 80;
+    }
+
+    execute!(stderr, MoveTo(0, 0), Clear(ClearType::All))
+        .context("failed to render worktree selection UI")?;
+
+    queue!(
+        stderr,
+        MoveToColumn(0),
+        Print("\x1b[33mUse ↑/↓ to choose, ENTER to select, ESC to cancel:\x1b[0m\r\n\r\n"),
+        Print("\x1b[36mSelect a worktree to cd into:\x1b[0m\r\n\r\n")
+    )
+    .context("failed to queue worktree selection header")?;
+
     for (i, wt) in worktrees.iter().enumerate() {
         let branch_display = if wt.bare {
             "(bare)".to_string()
@@ -1141,32 +1208,41 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| "(detached)".to_string())
         };
-        eprintln!("  {}. {} — {}", i + 1, branch_display, wt.path);
-    }
-    eprintln!();
-    eprint!("Enter number: ");
-    io::stderr().flush().context("failed to flush prompt")?;
-
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .context("failed to read selection")?;
-    let trimmed = answer.trim();
-    if trimmed.is_empty() {
-        bail!("no worktree selected");
-    }
-    let index: usize = trimmed
-        .parse::<usize>()
-        .context("invalid number")?
-        .checked_sub(1)
-        .context("number out of range")?;
-
-    if index >= worktrees.len() {
-        bail!("number out of range");
+        let text = format!("{}. {} — {}", i + 1, branch_display, wt.path);
+        let truncated = truncate_for_terminal(&text, (terminal_width as usize).saturating_sub(4));
+        let line = if i == selected {
+            format!("\x1b[33m> {truncated}\x1b[0m")
+        } else {
+            format!("  {truncated}")
+        };
+        queue!(stderr, MoveToColumn(0), Print(line), Print("\r\n"))
+            .context("failed to queue worktree selection item")?;
     }
 
-    println!("{}", worktrees[index].path);
+    stderr.flush().context("failed to flush stderr")?;
     Ok(())
+}
+
+fn truncate_for_terminal(value: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    value.chars().take(width).collect()
+}
+
+struct TerminalRawModeGuard;
+
+impl TerminalRawModeGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("failed to enable raw mode")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalRawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,7 +1265,7 @@ fn prompt_merge_target_action(target_branch: &str) -> Result<MergeTargetAction> 
     );
     io::stdout().flush().context("failed to flush prompt")?;
 
-    enable_raw_mode().context("failed to enable raw mode")?;
+    let _raw_mode = TerminalRawModeGuard::enter()?;
     let result = loop {
         let Event::Key(key) = event::read().context("failed to read merge target input")? else {
             continue;
@@ -1209,7 +1285,6 @@ fn prompt_merge_target_action(target_branch: &str) -> Result<MergeTargetAction> 
             _ => {}
         }
     };
-    disable_raw_mode().context("failed to disable raw mode")?;
     // Move to the next line after the prompt.
     println!();
     Ok(result)
