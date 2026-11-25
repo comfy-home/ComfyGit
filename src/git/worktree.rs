@@ -1120,6 +1120,9 @@ pub(crate) fn run_wt_remove(project_root: &str) -> Result<()> {
 
 /// `cg wt cd` — interactive picker that prints the selected worktree path.
 /// Used by shell integration to cd into the selected worktree.
+///
+/// All picker output goes to stderr and only the chosen path goes to stdout,
+/// so the prompt stays visible when stdout is captured (`cd "$(cg wt cd)"`).
 pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
     let worktrees = list_worktrees(project_root)?;
 
@@ -1127,9 +1130,9 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
         bail!("no worktrees found for this project");
     }
 
-    println!();
-    println!("\x1b[36mSelect a worktree to cd into:\x1b[0m");
-    println!();
+    eprintln!();
+    eprintln!("\x1b[36mSelect a worktree to cd into:\x1b[0m");
+    eprintln!();
     for (i, wt) in worktrees.iter().enumerate() {
         let branch_display = if wt.bare {
             "(bare)".to_string()
@@ -1138,18 +1141,21 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| "(detached)".to_string())
         };
-        println!("  {}. {} — {}", i + 1, branch_display, wt.path);
+        eprintln!("  {}. {} — {}", i + 1, branch_display, wt.path);
     }
-    println!();
-    print!("Enter number: ");
-    io::stdout().flush().context("failed to flush prompt")?;
+    eprintln!();
+    eprint!("Enter number: ");
+    io::stderr().flush().context("failed to flush prompt")?;
 
     let mut answer = String::new();
     io::stdin()
         .read_line(&mut answer)
         .context("failed to read selection")?;
-    let index: usize = answer
-        .trim()
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        bail!("no worktree selected");
+    }
+    let index: usize = trimmed
         .parse::<usize>()
         .context("invalid number")?
         .checked_sub(1)
@@ -1159,7 +1165,7 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
         bail!("number out of range");
     }
 
-    print!("{}", worktrees[index].path);
+    println!("{}", worktrees[index].path);
     Ok(())
 }
 
