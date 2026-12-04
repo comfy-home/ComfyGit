@@ -140,8 +140,48 @@ pub(crate) fn sync_current_branch(
             }
             Ok(())
         }
+        Err(error) if upstream_already_satisfied(repo_root, &current_branch, cancel.clone()) => {
+            // `git pull` always fetches the branch's upstream remote first,
+            // so an unreachable upstream (e.g. an offline VM mirror) fails the
+            // pull even when there is nothing to pull. When the upstream
+            // tracking ref is already contained in HEAD the pull is a no-op
+            // semantically, so the failure must not abort the flow.
+            let details = format!("{error:#}")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!(
+                "\x1b[33mwarning: {details}; upstream tracking ref is already contained in the branch, continuing\x1b[0m"
+            );
+            if stashed {
+                print_post_merge_stash_note();
+            }
+            Ok(())
+        }
         Err(error) => Err(error),
     }
+}
+
+/// True when the branch's upstream tracking ref is already an ancestor of
+/// HEAD — meaning `git pull --ff-only` had nothing to do, so a failure caused
+/// by an unreachable upstream remote is harmless.
+fn upstream_already_satisfied(
+    repo_root: &str,
+    branch: &str,
+    cancel: Option<GitCancellation>,
+) -> bool {
+    let Ok(Some(upstream_ref)) =
+        crate::git::branch_upstream_ref_with_cancel(repo_root, branch, cancel.clone())
+    else {
+        return false;
+    };
+    run_git_with_cancel(
+        repo_root,
+        &["merge-base", "--is-ancestor", &upstream_ref, "HEAD"],
+        cancel,
+    )
+    .map(|output| output.success)
+    .unwrap_or(false)
 }
 
 /// Fast-forwards the current branch to `<remote>/<branch>` when that
