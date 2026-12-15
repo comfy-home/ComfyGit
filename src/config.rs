@@ -169,6 +169,9 @@ pub struct ProjectConfig {
     /// When true, ComfyGitFlow-specific settings and workflows apply to this project.
     #[serde(default)]
     pub comfygitflow_enabled: bool,
+    /// Comment-toggle rules applied to files when creating/ending worktrees.
+    #[serde(default)]
+    pub worktree_rules: Vec<WorktreeCommentRule>,
 }
 
 impl ProjectConfig {
@@ -1190,6 +1193,50 @@ impl BranchScopeKind {
     }
 }
 
+/// What a [`WorktreeCommentRule`] does to its target lines when a worktree is
+/// created.  `cg wt end` always applies the inverse, so the merged result
+/// matches the main worktree state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeRuleAction {
+    /// Remove the comment marker from the target lines on `cg wt new`
+    /// (re-added before the merge on `cg wt end`).
+    #[default]
+    UncommentOnCreate,
+    /// Add a comment marker to the target lines on `cg wt new`
+    /// (removed before the merge on `cg wt end`).
+    CommentOutOnCreate,
+}
+
+impl WorktreeRuleAction {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            WorktreeRuleAction::UncommentOnCreate => "Uncomment on WT creation",
+            WorktreeRuleAction::CommentOutOnCreate => "Comment out on WT creation",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            WorktreeRuleAction::UncommentOnCreate => WorktreeRuleAction::CommentOutOnCreate,
+            WorktreeRuleAction::CommentOutOnCreate => WorktreeRuleAction::UncommentOnCreate,
+        }
+    }
+}
+
+/// One worktree comment rule: toggle comment markers on the given lines of a
+/// repo-relative file while the worktree exists.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorktreeCommentRule {
+    /// Repo-relative path of the file (e.g. `Cargo.toml` or `src/app/config.rs`).
+    pub file_path: String,
+    /// What to do with the target lines on `cg wt new` (inverted on `cg wt end`).
+    pub action: WorktreeRuleAction,
+    /// 1-based line spec: `24`, `24-26`, `24,25,26` or mixes like `24,26-28`.
+    pub lines: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RepoConfig {
@@ -1597,6 +1644,7 @@ mod tests {
             manual_top_picks: Vec::new(),
             advanced_alias: Default::default(),
             comfygitflow_enabled: false,
+            worktree_rules: Vec::new(),
         };
         assert!(!project.comfygitflow_enabled);
     }

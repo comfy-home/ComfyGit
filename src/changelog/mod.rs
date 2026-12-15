@@ -1271,7 +1271,9 @@ fn parse_top_pick_message(segment: &str) -> Option<MessageItem> {
             // Look for either next *** or next ** at same level
             let next_stars = content.find("***");
             // Find next ** but skip position 0 (that would be the current marker)
-            let next_double = content[1..].find("**").map(|p| p + 1);
+            let next_double = content
+                .get(1..)
+                .and_then(|tail| tail.find("**").map(|p| p + 1));
             let next_pos = match (next_stars, next_double) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) => a,
@@ -2571,6 +2573,20 @@ mod tests {
         );
         assert!(changelog.markdown.contains("Contains this"));
         assert!(changelog.markdown.contains("Which is useful"));
+    }
+
+    #[test]
+    fn top_pick_trailing_double_star_marker_does_not_panic() {
+        // A segment ending in a bare `**` marker left `cursor` at exactly "**",
+        // which panicked on `content[1..]` (empty string slice).
+        let parsed = ParsedCommit::parse("top1: *Header **bullet**", "a1b2c3d");
+        assert!(parsed.is_top_pick_config);
+    }
+
+    #[test]
+    fn top_pick_message_is_only_double_stars_does_not_panic() {
+        let parsed = ParsedCommit::parse("top2: **", "a1b2c3d");
+        assert!(parsed.is_top_pick_config);
     }
 
     #[test]

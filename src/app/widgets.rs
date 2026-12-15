@@ -156,6 +156,7 @@ pub(crate) enum BrowseTarget {
     ProjectSettingsAliasDistPath,
     ProjectSettingsAliasUiPath,
     ProjectSettingsAliasCustomPath(u16),
+    ProjectSettingsWorktreeRuleFile(u16),
 }
 
 pub(crate) struct FileBrowserDialog {
@@ -188,6 +189,7 @@ impl FileBrowserDialog {
             | BrowseTarget::ProjectSettingsReleaseNowLinuxArm
             | BrowseTarget::ProjectSettingsReleaseNowLinuxAmd
             | BrowseTarget::ProjectSettingsReleaseNowMacOs => "Browse Release Script",
+            BrowseTarget::ProjectSettingsWorktreeRuleFile(_) => "Browse Rule File",
             _ => "Browse Target Path",
         };
 

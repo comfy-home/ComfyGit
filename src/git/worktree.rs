@@ -10,11 +10,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use crossterm::{
+    cursor::{MoveTo, MoveToColumn},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal::{disable_raw_mode, enable_raw_mode},
+    execute, queue,
+    style::Print,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size},
 };
 
 use crate::cli::best_effort_canonicalize;
+use crate::config::WorktreeCommentRule;
 use crate::git::{GitCancellation, run_git_checked, run_git_checked_with_cancel};
 
 // ---------------------------------------------------------------------------
@@ -256,6 +260,7 @@ pub(crate) fn run_wt_new(
     project_name: &str,
     project_root: &Path,
     worktree_root: Option<&str>,
+    comment_rules: &[WorktreeCommentRule],
 ) -> Result<()> {
     println!();
     println!("\x1b[36mCreate a new worktree for {project_name}\x1b[0m");
@@ -309,13 +314,33 @@ pub(crate) fn run_wt_new(
             );
             0
         });
-    if adjusted > 0 {
+    // Apply worktree comment rules (e.g. uncomment a `[workspace]` block that
+    // must stay commented on main).
+    let toggled = crate::git::apply_worktree_comment_rules(
+        &wt_path,
+        comment_rules,
+        crate::git::WorktreeCommentMode::Create,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("\x1b[33mwarning: failed to apply worktree comment rules: {err}\x1b[0m");
+        0
+    });
+
+    if adjusted > 0 || toggled > 0 {
         run_git_checked(&wt_path_display, &["add", "-A"])?;
-        run_git_checked(
-            &wt_path_display,
-            &["commit", "-m", "chore: adjust relative paths for worktree"],
-        )?;
-        println!("  Adjusted \x1b[33m{adjusted}\x1b[0m relative path(s) in config files.");
+        let message = match (adjusted > 0, toggled > 0) {
+            (true, true) => "chore: adjust worktree config (paths and comment rules)",
+            (true, false) => "chore: adjust relative paths for worktree",
+            (false, true) => "chore: apply worktree comment rules",
+            (false, false) => unreachable!(),
+        };
+        run_git_checked(&wt_path_display, &["commit", "-m", message])?;
+        if adjusted > 0 {
+            println!("  Adjusted \x1b[33m{adjusted}\x1b[0m relative path(s) in config files.");
+        }
+        if toggled > 0 {
+            println!("  Toggled \x1b[33m{toggled}\x1b[0m commented line(s) via worktree rules.");
+        }
     }
 
     println!();
@@ -342,6 +367,7 @@ pub(crate) fn run_wt_end(
     _worktree_root: Option<&str>,
     custom_main_branch: Option<&str>,
     comfygitflow_enabled: bool,
+    comment_rules: &[WorktreeCommentRule],
     cancel: Option<GitCancellation>,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
@@ -398,6 +424,7 @@ pub(crate) fn run_wt_end(
         &main_root,
         &worktree_toplevel,
         &worktree_path,
+        comment_rules,
         cancel.clone(),
     )?;
     if !matches!(restore, WorktreeRestore::Nothing) {
@@ -548,6 +575,7 @@ pub(crate) fn run_wt_end_local(
     _worktree_root: Option<&str>,
     _custom_main_branch: Option<&str>,
     _comfygitflow_enabled: bool,
+    comment_rules: &[WorktreeCommentRule],
     cancel: Option<GitCancellation>,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
@@ -644,6 +672,7 @@ pub(crate) fn run_wt_end_local(
         &main_root,
         &worktree_toplevel,
         &worktree_path,
+        comment_rules,
         cancel.clone(),
     )?;
     println!();
@@ -763,10 +792,14 @@ pub(crate) fn run_wt_end_local(
     Ok(())
 }
 
-/// Commit message of the pre-merge config-path restore commit created on the
-/// worktree branch.  Also used to recognise a restore commit left at the
-/// branch tip by a previous `cg wt end` run, so retries stay idempotent.
-const RESTORE_PATHS_COMMIT_MESSAGE: &str = "chore: restore relative paths before worktree merge";
+/// Commit message of the pre-merge restore commit created on the worktree
+/// branch (config paths + comment-rule inverses).  Also used to recognise a
+/// restore commit left at the branch tip by a previous `cg wt end` run, so
+/// retries stay idempotent.
+const RESTORE_COMMIT_MESSAGE: &str = "chore: restore worktree config before merge";
+/// Message used by earlier builds — still recognised so a commit created by
+/// them makes a retry skip the restore instead of mangling the paths.
+const RESTORE_COMMIT_MESSAGE_LEGACY: &str = "chore: restore relative paths before worktree merge";
 
 /// Result of [`restore_paths_on_worktree_branch`].
 enum WorktreeRestore {
@@ -790,6 +823,7 @@ fn restore_paths_on_worktree_branch(
     main_root: &Path,
     worktree_toplevel: &Path,
     worktree_path: &str,
+    comment_rules: &[WorktreeCommentRule],
     cancel: Option<GitCancellation>,
 ) -> Result<WorktreeRestore> {
     // A restore commit left at the branch tip by a previous run means the
@@ -798,7 +832,8 @@ fn restore_paths_on_worktree_branch(
     let head_subject =
         run_git_checked_with_cancel(worktree_path, &["log", "-1", "--pretty=%s"], cancel.clone())
             .unwrap_or_default();
-    if head_subject.trim() == RESTORE_PATHS_COMMIT_MESSAGE {
+    let head_subject = head_subject.trim();
+    if head_subject == RESTORE_COMMIT_MESSAGE || head_subject == RESTORE_COMMIT_MESSAGE_LEGACY {
         return Ok(WorktreeRestore::AlreadyPresent);
     }
 
@@ -810,7 +845,18 @@ fn restore_paths_on_worktree_branch(
             );
             0
         });
-    if restored == 0 {
+    // Apply the inverse of the worktree comment rules so the merged content
+    // matches the main worktree state.
+    let toggled = crate::git::apply_worktree_comment_rules(
+        worktree_toplevel,
+        comment_rules,
+        crate::git::WorktreeCommentMode::End,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("\x1b[33mwarning: failed to restore worktree comment rules: {err}\x1b[0m");
+        0
+    });
+    if restored == 0 && toggled == 0 {
         return Ok(WorktreeRestore::Nothing);
     }
 
@@ -828,10 +874,15 @@ fn restore_paths_on_worktree_branch(
     }
     run_git_checked_with_cancel(
         worktree_path,
-        &["commit", "-m", RESTORE_PATHS_COMMIT_MESSAGE],
+        &["commit", "-m", RESTORE_COMMIT_MESSAGE],
         cancel.clone(),
     )?;
-    println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
+    if restored > 0 {
+        println!("  Restored \x1b[33m{restored}\x1b[0m relative path(s) in config files.");
+    }
+    if toggled > 0 {
+        println!("  Toggled \x1b[33m{toggled}\x1b[0m commented line(s) via worktree rules.");
+    }
     Ok(WorktreeRestore::Created)
 }
 
@@ -1070,8 +1121,11 @@ pub(crate) fn run_wt_remove(project_root: &str) -> Result<()> {
     Ok(())
 }
 
-/// `cg wt cd` — interactive picker that prints the selected worktree path.
+/// `cg wt cd` — arrow-key picker that prints the selected worktree path.
 /// Used by shell integration to cd into the selected worktree.
+///
+/// The picker renders on stderr and only the chosen path goes to stdout, so
+/// the prompt stays visible when stdout is captured (`cd "$(cg wt cd)"`).
 pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
     let worktrees = list_worktrees(project_root)?;
 
@@ -1079,9 +1133,73 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
         bail!("no worktrees found for this project");
     }
 
-    println!();
-    println!("\x1b[36mSelect a worktree to cd into:\x1b[0m");
-    println!();
+    let index = prompt_worktree_selection(&worktrees)?;
+    println!("{}", worktrees[index].path);
+    Ok(())
+}
+
+/// Arrow-key picker over `worktrees`, rendered on stderr.  Returns the index
+/// of the selected entry.  Enter selects, Esc/Ctrl+C cancels.
+fn prompt_worktree_selection(worktrees: &[WorktreeInfo]) -> Result<usize> {
+    let raw_mode = TerminalRawModeGuard::enter()?;
+    let mut selected = 0usize;
+
+    loop {
+        render_worktree_selection_ui(worktrees, selected)?;
+
+        let Event::Key(key) = event::read().context("failed to read worktree selection input")?
+        else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+
+        match key.code {
+            KeyCode::Up => {
+                selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                selected = (selected + 1).min(worktrees.len() - 1);
+            }
+            KeyCode::Enter => {
+                drop(raw_mode);
+                eprintln!();
+                return Ok(selected);
+            }
+            KeyCode::Esc => {
+                drop(raw_mode);
+                eprintln!();
+                bail!("cancelled by user");
+            }
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                drop(raw_mode);
+                eprintln!();
+                bail!("cancelled by user");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render_worktree_selection_ui(worktrees: &[WorktreeInfo], selected: usize) -> Result<()> {
+    let mut stderr = io::stderr();
+    let (mut terminal_width, _) = size().unwrap_or((80, 24));
+    if terminal_width == 0 {
+        terminal_width = 80;
+    }
+
+    execute!(stderr, MoveTo(0, 0), Clear(ClearType::All))
+        .context("failed to render worktree selection UI")?;
+
+    queue!(
+        stderr,
+        MoveToColumn(0),
+        Print("\x1b[33mUse ↑/↓ to choose, ENTER to select, ESC to cancel:\x1b[0m\r\n\r\n"),
+        Print("\x1b[36mSelect a worktree to cd into:\x1b[0m\r\n\r\n")
+    )
+    .context("failed to queue worktree selection header")?;
+
     for (i, wt) in worktrees.iter().enumerate() {
         let branch_display = if wt.bare {
             "(bare)".to_string()
@@ -1090,29 +1208,41 @@ pub(crate) fn run_wt_cd_pwd(project_root: &str) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| "(detached)".to_string())
         };
-        println!("  {}. {} — {}", i + 1, branch_display, wt.path);
-    }
-    println!();
-    print!("Enter number: ");
-    io::stdout().flush().context("failed to flush prompt")?;
-
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .context("failed to read selection")?;
-    let index: usize = answer
-        .trim()
-        .parse::<usize>()
-        .context("invalid number")?
-        .checked_sub(1)
-        .context("number out of range")?;
-
-    if index >= worktrees.len() {
-        bail!("number out of range");
+        let text = format!("{}. {} — {}", i + 1, branch_display, wt.path);
+        let truncated = truncate_for_terminal(&text, (terminal_width as usize).saturating_sub(4));
+        let line = if i == selected {
+            format!("\x1b[33m> {truncated}\x1b[0m")
+        } else {
+            format!("  {truncated}")
+        };
+        queue!(stderr, MoveToColumn(0), Print(line), Print("\r\n"))
+            .context("failed to queue worktree selection item")?;
     }
 
-    print!("{}", worktrees[index].path);
+    stderr.flush().context("failed to flush stderr")?;
     Ok(())
+}
+
+fn truncate_for_terminal(value: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    value.chars().take(width).collect()
+}
+
+struct TerminalRawModeGuard;
+
+impl TerminalRawModeGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("failed to enable raw mode")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalRawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,7 +1265,7 @@ fn prompt_merge_target_action(target_branch: &str) -> Result<MergeTargetAction> 
     );
     io::stdout().flush().context("failed to flush prompt")?;
 
-    enable_raw_mode().context("failed to enable raw mode")?;
+    let _raw_mode = TerminalRawModeGuard::enter()?;
     let result = loop {
         let Event::Key(key) = event::read().context("failed to read merge target input")? else {
             continue;
@@ -1155,7 +1285,6 @@ fn prompt_merge_target_action(target_branch: &str) -> Result<MergeTargetAction> 
             _ => {}
         }
     };
-    disable_raw_mode().context("failed to disable raw mode")?;
     // Move to the next line after the prompt.
     println!();
     Ok(result)

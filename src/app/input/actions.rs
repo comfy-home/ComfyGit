@@ -2643,7 +2643,8 @@ impl App {
             | BrowseTarget::ProjectSettingsReleaseNowMacOs
             | BrowseTarget::ProjectSettingsAliasDistPath
             | BrowseTarget::ProjectSettingsAliasUiPath
-            | BrowseTarget::ProjectSettingsAliasCustomPath(_) => {
+            | BrowseTarget::ProjectSettingsAliasCustomPath(_)
+            | BrowseTarget::ProjectSettingsWorktreeRuleFile(_) => {
                 project_settings::resolved_project_settings_browser_path(self, target)
             }
         }
@@ -2709,7 +2710,8 @@ impl App {
             | BrowseTarget::ProjectSettingsReleaseNowMacOs
             | BrowseTarget::ProjectSettingsAliasDistPath
             | BrowseTarget::ProjectSettingsAliasUiPath
-            | BrowseTarget::ProjectSettingsAliasCustomPath(_) => {
+            | BrowseTarget::ProjectSettingsAliasCustomPath(_)
+            | BrowseTarget::ProjectSettingsWorktreeRuleFile(_) => {
                 if project_settings::apply_browser_selection(self, target, selected)? {
                     self.browser_dialog = None;
                     self.status = StatusMessage::success("Selection applied.");

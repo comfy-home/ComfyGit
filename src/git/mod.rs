@@ -12,6 +12,7 @@ mod status;
 mod sync;
 mod toast_events;
 mod worktree;
+mod worktree_comments;
 mod worktree_paths;
 
 pub(crate) use alt::*;
@@ -31,6 +32,7 @@ pub(crate) use toast_events::{
     send_git_toast_event,
 };
 pub(crate) use worktree::*;
+pub(crate) use worktree_comments::{WorktreeCommentMode, apply_worktree_comment_rules};
 pub(crate) use worktree_paths::{adjust_paths_for_worktree, restore_paths_before_merge};
 
 /// Git-related utilities for interacting with repositories, collecting activity summaries, and managing tags.
@@ -110,7 +112,22 @@ pub(crate) fn ensure_local_branch_published_and_in_sync_with_cancel(
         &format!("{branch_role} '{branch_name}' upstream='{upstream_ref}'"),
     );
 
-    fetch_remote_for_upstream_with_cancel(repo_root, &upstream_ref, cancel.clone())?;
+    let mut fetch_failed = false;
+    if let Err(error) =
+        fetch_remote_for_upstream_with_cancel(repo_root, &upstream_ref, cancel.clone())
+    {
+        // An unreachable upstream remote (e.g. a local VM mirror that is
+        // offline) must not abort the flow: the divergence check below still
+        // runs against the last-known remote-tracking ref.
+        let details = format!("{error:#}")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "\x1b[33mwarning: {details}; continuing with last-known remote-tracking state\x1b[0m"
+        );
+        fetch_failed = true;
+    }
     let (ahead_count, behind_count) =
         branch_divergence_counts_with_cancel(repo_root, branch_name, &upstream_ref, cancel)?;
 
@@ -120,6 +137,20 @@ pub(crate) fn ensure_local_branch_published_and_in_sync_with_cancel(
             "{branch_role} '{branch_name}' vs '{upstream_ref}': ahead={ahead_count} behind={behind_count}"
         ),
     );
+
+    if fetch_failed && (ahead_count != 0 || behind_count != 0) {
+        // The tracking ref could not be refreshed, so a nonzero divergence may
+        // be stale rather than real — and when the upstream remote is not the
+        // forge (e.g. a mirror), pushing to it is irrelevant to the PR flow
+        // entirely. Hard-blocking here would leave the user stuck with no
+        // workaround, so degrade to a warning; the forge API remains the
+        // ultimate arbiter of what the PR contains.
+        eprintln!(
+            "\x1b[33mwarning: {} '{}' vs '{}': ahead {}, behind {} — unverifiable while the remote is unreachable, continuing\x1b[0m",
+            branch_role, branch_name, upstream_ref, ahead_count, behind_count
+        );
+        return Ok(upstream_ref);
+    }
 
     match (ahead_count, behind_count) {
         (0, 0) => Ok(upstream_ref),
@@ -249,7 +280,7 @@ pub(crate) fn default_push_remote_name(repo_root: &str) -> Result<String> {
     )
 }
 
-fn branch_upstream_ref_with_cancel(
+pub(crate) fn branch_upstream_ref_with_cancel(
     repo_root: &str,
     branch_name: &str,
     cancel: Option<GitCancellation>,
@@ -1754,6 +1785,71 @@ version = "4.5.6"
             .trim(),
             "origin/0.1.x"
         );
+
+        fs::remove_dir_all(&repo_dir).expect("remove worktree repo dir");
+        fs::remove_dir_all(&bare_dir).expect("remove bare repo dir");
+    }
+
+    #[test]
+    fn ensure_local_branch_published_and_in_sync_tolerates_unreachable_upstream_remote() {
+        // Regression test: a branch tracking a remote that is offline (e.g. a
+        // local VM mirror) must not abort the flow — the divergence check
+        // falls back to the last-known remote-tracking ref.
+        let bare_dir = create_temp_repo_dir("offline-upstream-bare");
+        let bare_root = bare_dir.to_string_lossy().to_string();
+        run_git_checked(&bare_root, &["init", "--bare"]).expect("init bare repo");
+
+        let repo_dir = create_temp_repo_dir("offline-upstream-worktree");
+        let repo_root = repo_dir.to_string_lossy().to_string();
+        init_temp_git_repo(&repo_root);
+
+        fs::write(repo_dir.join("tracked.txt"), "base\n").expect("write tracked file");
+        run_git_checked(&repo_root, &["add", "tracked.txt"]).expect("stage file");
+        run_git_checked(&repo_root, &["commit", "-m", "base"]).expect("commit base file");
+        run_git_checked(&repo_root, &["remote", "add", "origin", &bare_root])
+            .expect("add origin remote");
+        run_git_checked(&repo_root, &["push", "-u", "origin", "main"]).expect("push main");
+
+        // Break the remote so `git fetch` fails, mimicking an offline VM mirror.
+        run_git_checked(
+            &repo_root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/unreachable-remote",
+            ],
+        )
+        .expect("break origin url");
+
+        let upstream = ensure_local_branch_published_and_in_sync_with_cancel(
+            &repo_root,
+            "main",
+            "current branch",
+            "cg pr",
+            None,
+        )
+        .expect("in-sync branch with unreachable upstream should validate");
+
+        assert_eq!(upstream, "origin/main");
+
+        // A branch ahead of the stale tracking ref must also pass: with the
+        // remote unreachable the divergence cannot be verified, and blocking
+        // would leave the user stuck when pushing is impossible or irrelevant.
+        fs::write(repo_dir.join("tracked.txt"), "base\nmore\n").expect("update tracked file");
+        run_git_checked(&repo_root, &["add", "tracked.txt"]).expect("stage update");
+        run_git_checked(&repo_root, &["commit", "-m", "more"]).expect("commit update");
+
+        let upstream = ensure_local_branch_published_and_in_sync_with_cancel(
+            &repo_root,
+            "main",
+            "current branch",
+            "cg pr",
+            None,
+        )
+        .expect("diverged branch with unreachable upstream should validate with warning");
+
+        assert_eq!(upstream, "origin/main");
 
         fs::remove_dir_all(&repo_dir).expect("remove worktree repo dir");
         fs::remove_dir_all(&bare_dir).expect("remove bare repo dir");

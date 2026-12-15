@@ -34,6 +34,11 @@ use super::ps_alias::{
     delete_alias_custom, persist_alias_state_to_project, render_alias_row,
     set_alias_path_from_browse, sync_alias_state_from_project,
 };
+use super::ps_worktrees::{
+    WorktreeRuleEntryState, add_worktree_rule, append_worktree_rule_fields,
+    append_worktree_rule_rows, delete_worktree_rule, persist_worktree_rule_state,
+    render_worktree_rule_row, set_worktree_rule_file_from_browse, sync_worktree_rule_state,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProjectSettingsTab {
@@ -156,6 +161,11 @@ pub(crate) enum ProjectSettingsFocus {
     ReadmeInjectDepthLast5,
     ReadmeInjectDepthLast10,
     ReleaseTitleTemplate,
+    WorktreeRuleFile(u16),
+    WorktreeRuleAction(u16),
+    WorktreeRuleLines(u16),
+    WorktreeRuleDelete(u16),
+    WorktreeRuleAdd,
 }
 
 #[derive(Clone)]
@@ -190,6 +200,7 @@ pub(crate) struct ProjectSettingsState {
     pub(crate) quick_downloads_footer: TextInput,
     pub(crate) readme_inject_at_row: TextInput,
     pub(crate) release_title_template: TextInput,
+    pub(crate) worktree_rules: Vec<WorktreeRuleEntryState>,
 }
 
 impl Default for ProjectSettingsState {
@@ -225,6 +236,7 @@ impl Default for ProjectSettingsState {
             quick_downloads_footer: TextInput::with_value(""),
             readme_inject_at_row: TextInput::with_value(""),
             release_title_template: TextInput::with_value(""),
+            worktree_rules: Vec::new(),
         }
     }
 }
@@ -249,6 +261,7 @@ impl ProjectSettingsState {
             .set_value(project.repo_custom_main_branch_value_for_scope(scope_index));
         self.alias.set_value(project.alias.clone());
         sync_alias_state_from_project(self, project, scope_index);
+        sync_worktree_rule_state(self, project, scope_index);
         self.changelog_path
             .set_value(project.changelog_path_for_scope(scope_index).to_string());
         self.changelog_hide_pr_messages = project.changelog_hide_pr_messages_for_scope(scope_index);
@@ -318,7 +331,7 @@ impl ProjectSettingsState {
                 append_alias_visible_fields(&mut fields, project, scope_index, self);
                 fields
             }
-            ProjectSettingsTab::Git => git_visible_fields(project, scope_index),
+            ProjectSettingsTab::Git => git_visible_fields(project, scope_index, self),
             ProjectSettingsTab::Changelogs => changelog_visible_fields(project, scope_index),
             ProjectSettingsTab::Distro => {
                 let mut fields = vec![ProjectSettingsFocus::ReleaseNowEnabled];
@@ -415,6 +428,8 @@ impl ProjectSettingsState {
                     | ProjectSettingsFocus::QuickDownloadsFooter
                     | ProjectSettingsFocus::ReadmeInjectAtRow
                     | ProjectSettingsFocus::ReleaseTitleTemplate
+                    | ProjectSettingsFocus::WorktreeRuleFile(_)
+                    | ProjectSettingsFocus::WorktreeRuleLines(_)
             )
     }
 
@@ -438,6 +453,14 @@ impl ProjectSettingsState {
             ProjectSettingsFocus::QuickDownloadsFooter => Some(&mut self.quick_downloads_footer),
             ProjectSettingsFocus::ReadmeInjectAtRow => Some(&mut self.readme_inject_at_row),
             ProjectSettingsFocus::ReleaseTitleTemplate => Some(&mut self.release_title_template),
+            ProjectSettingsFocus::WorktreeRuleFile(index) => self
+                .worktree_rules
+                .get_mut(index as usize)
+                .map(|entry| &mut entry.file_path),
+            ProjectSettingsFocus::WorktreeRuleLines(index) => self
+                .worktree_rules
+                .get_mut(index as usize)
+                .map(|entry| &mut entry.lines),
             _ => None,
         }
     }
@@ -446,6 +469,12 @@ impl ProjectSettingsState {
         if self.focus == ProjectSettingsFocus::ReadmeInjectAtRow
             && let crossterm::event::KeyCode::Char(c) = key.code
             && !c.is_ascii_digit()
+        {
+            return;
+        }
+        if matches!(self.focus, ProjectSettingsFocus::WorktreeRuleLines(_))
+            && let crossterm::event::KeyCode::Char(c) = key.code
+            && !(c.is_ascii_digit() || c == ',' || c == '-' || c == ' ')
         {
             return;
         }
@@ -588,6 +617,16 @@ impl ProjectSettingsState {
             ProjectSettingsFocus::ReleaseTitleTemplate => self
                 .release_title_template
                 .display_line_with_width(focused, max_width),
+            ProjectSettingsFocus::WorktreeRuleFile(index) => self
+                .worktree_rules
+                .get(index as usize)
+                .map(|entry| entry.file_path.display_line_with_width(focused, max_width))
+                .unwrap_or_else(|| Line::from(String::new())),
+            ProjectSettingsFocus::WorktreeRuleLines(index) => self
+                .worktree_rules
+                .get(index as usize)
+                .map(|entry| entry.lines.display_line_with_width(focused, max_width))
+                .unwrap_or_else(|| Line::from(String::new())),
             _ => Line::from(String::new()),
         }
     }
@@ -871,11 +910,23 @@ pub(crate) fn try_handle_project_settings_key(app: &mut App, key: KeyEvent) -> R
             toggle_focused_project_settings_control(app)?;
             Ok(true)
         }
+        KeyCode::Left | KeyCode::Right
+            if matches!(
+                app.project_settings_state.focus,
+                ProjectSettingsFocus::WorktreeRuleAction(_)
+            ) =>
+        {
+            toggle_focused_project_settings_control(app)?;
+            Ok(true)
+        }
         KeyCode::Enter | KeyCode::Char(' ')
             if matches!(
                 app.project_settings_state.focus,
                 ProjectSettingsFocus::AliasCustomAdd
                     | ProjectSettingsFocus::AliasCustomDraftConfirm
+                    | ProjectSettingsFocus::AliasCustomDelete(_)
+                    | ProjectSettingsFocus::WorktreeRuleAdd
+                    | ProjectSettingsFocus::WorktreeRuleDelete(_)
             ) =>
         {
             activate_project_settings_field(app, app.project_settings_state.focus)?;
@@ -887,6 +938,7 @@ pub(crate) fn try_handle_project_settings_key(app: &mut App, key: KeyEvent) -> R
                 ProjectSettingsFocus::QuickDownloadsPosition
                     | ProjectSettingsFocus::PostMergeSourceBranch
                     | ProjectSettingsFocus::MirrorSyncAfterMerge
+                    | ProjectSettingsFocus::WorktreeRuleAction(_)
             ) =>
         {
             toggle_focused_project_settings_control(app)?;
@@ -958,6 +1010,14 @@ pub(crate) fn activate_project_settings_field(
         delete_alias_custom(app, index);
         return persist_project_settings_inputs(app);
     }
+    if focus == ProjectSettingsFocus::WorktreeRuleAdd {
+        add_worktree_rule(&mut app.project_settings_state);
+        return Ok(());
+    }
+    if let ProjectSettingsFocus::WorktreeRuleDelete(index) = focus {
+        delete_worktree_rule(&mut app.project_settings_state, index);
+        return persist_project_settings_inputs(app);
+    }
     Ok(())
 }
 
@@ -990,6 +1050,8 @@ pub(crate) enum ProjectSettingsRow {
     AliasCustom { index: u16 },
     AliasCustomDraft,
     AliasAddButton,
+    WorktreeRule { index: u16 },
+    WorktreeRuleAddButton,
 }
 
 impl ProjectSettingsRow {
@@ -1003,6 +1065,7 @@ impl ProjectSettingsRow {
             Self::InjectDepth => 2,
             Self::AliasCustom { .. } | Self::AliasCustomDraft => 3,
             Self::AliasAddButton => 3,
+            Self::WorktreeRule { .. } | Self::WorktreeRuleAddButton => 3,
         }
     }
 
@@ -1014,6 +1077,8 @@ impl ProjectSettingsRow {
             Self::AliasCustom { index } => Some(ProjectSettingsFocus::AliasCustomPath(*index)),
             Self::AliasCustomDraft => Some(ProjectSettingsFocus::AliasCustomDraftName),
             Self::AliasAddButton => Some(ProjectSettingsFocus::AliasCustomAdd),
+            Self::WorktreeRule { index } => Some(ProjectSettingsFocus::WorktreeRuleFile(*index)),
+            Self::WorktreeRuleAddButton => Some(ProjectSettingsFocus::WorktreeRuleAdd),
             _ => None,
         }
     }
@@ -1055,6 +1120,9 @@ pub(crate) fn open_browser_for_project_settings_focus(app: &mut App) -> Result<(
         ProjectSettingsFocus::AliasUiPath => BrowseTarget::ProjectSettingsAliasUiPath,
         ProjectSettingsFocus::AliasCustomPath(index) => {
             BrowseTarget::ProjectSettingsAliasCustomPath(index)
+        }
+        ProjectSettingsFocus::WorktreeRuleFile(index) => {
+            BrowseTarget::ProjectSettingsWorktreeRuleFile(index)
         }
         _ => return Ok(()),
     };
@@ -1148,6 +1216,11 @@ pub(crate) fn initial_browser_path(app: &App, target: BrowseTarget) -> Option<St
             .alias_custom
             .get(index as usize)
             .map(|entry| entry.path.value().to_string()),
+        BrowseTarget::ProjectSettingsWorktreeRuleFile(index) => app
+            .project_settings_state
+            .worktree_rules
+            .get(index as usize)
+            .map(|entry| entry.file_path.value().to_string()),
         _ => None,
     }
 }
@@ -1169,6 +1242,9 @@ pub(crate) fn apply_browser_selection(
         BrowseTarget::ProjectSettingsAliasCustomPath(index) => {
             ProjectSettingsFocus::AliasCustomPath(index)
         }
+        BrowseTarget::ProjectSettingsWorktreeRuleFile(index) => {
+            ProjectSettingsFocus::WorktreeRuleFile(index)
+        }
         _ => return Ok(false),
     };
     app.project_settings_state.focus = field;
@@ -1179,6 +1255,8 @@ pub(crate) fn apply_browser_selection(
             | ProjectSettingsFocus::AliasCustomPath(_)
     ) {
         set_alias_path_from_browse(&mut app.project_settings_state, field, value);
+    } else if let ProjectSettingsFocus::WorktreeRuleFile(index) = field {
+        set_worktree_rule_file_from_browse(&mut app.project_settings_state, index, value);
     } else {
         app.project_settings_state
             .set_value_from_browse(field, value);
@@ -1375,6 +1453,16 @@ fn render_scrollable_rows(
                     app.project_settings_state.focus,
                 );
             }
+            row @ (ProjectSettingsRow::WorktreeRule { .. }
+            | ProjectSettingsRow::WorktreeRuleAddButton) => {
+                render_worktree_rule_row(
+                    app,
+                    frame,
+                    row_area,
+                    row,
+                    app.project_settings_state.focus,
+                );
+            }
             _ => {}
         }
 
@@ -1421,7 +1509,7 @@ fn build_rows(
 ) -> Vec<ProjectSettingsRow> {
     match tab {
         ProjectSettingsTab::General => build_general_rows(project, scope_index, state),
-        ProjectSettingsTab::Git => build_git_rows(project, scope_index),
+        ProjectSettingsTab::Git => build_git_rows(project, scope_index, state),
         ProjectSettingsTab::Changelogs => build_changelogs_rows(project, scope_index),
         ProjectSettingsTab::Distro => build_distro_rows(project, scope_index),
         ProjectSettingsTab::RlsQd => build_rls_qd_rows(project, scope_index),
@@ -1491,15 +1579,24 @@ fn build_general_rows(
     rows
 }
 
-fn git_visible_fields(project: &ProjectConfig, _scope_index: usize) -> Vec<ProjectSettingsFocus> {
+fn git_visible_fields(
+    project: &ProjectConfig,
+    _scope_index: usize,
+    state: &ProjectSettingsState,
+) -> Vec<ProjectSettingsFocus> {
     let mut fields = vec![ProjectSettingsFocus::PostMergeSourceBranch];
     if project.integration_mode.is_dual_forge() {
         fields.push(ProjectSettingsFocus::MirrorSyncAfterMerge);
     }
+    append_worktree_rule_fields(&mut fields, state);
     fields
 }
 
-fn build_git_rows(project: &ProjectConfig, scope_index: usize) -> Vec<ProjectSettingsRow> {
+fn build_git_rows(
+    project: &ProjectConfig,
+    scope_index: usize,
+    state: &ProjectSettingsState,
+) -> Vec<ProjectSettingsRow> {
     let scope_label = format!("Project/Scope: {}", active_scope_name(project, scope_index));
     let mut rows = vec![
         ProjectSettingsRow::Text(Line::from(scope_label).bold()),
@@ -1518,6 +1615,7 @@ fn build_git_rows(project: &ProjectConfig, scope_index: usize) -> Vec<ProjectSet
             ProjectSettingsFocus::MirrorSyncAfterMerge,
         ));
     }
+    append_worktree_rule_rows(&mut rows, state);
     if !project.comfygitflow_enabled {
         rows.push(ProjectSettingsRow::Spacer(1));
         rows.push(ProjectSettingsRow::Text(
@@ -1545,7 +1643,7 @@ fn render_git_settings(
         area,
         project,
         scope_index,
-        &build_git_rows(project, scope_index),
+        &build_git_rows(project, scope_index, &app.project_settings_state),
     );
 }
 
@@ -2367,6 +2465,25 @@ fn toggle_focused_project_settings_control(app: &mut App) -> Result<()> {
         ProjectSettingsFocus::MirrorSyncAfterMerge => {
             adjust_mirror_sync_after_merge(app, MirrorSyncAfterMerge::next)?;
         }
+        ProjectSettingsFocus::WorktreeRuleAction(index) => {
+            if let Some(entry) = app
+                .project_settings_state
+                .worktree_rules
+                .get_mut(index as usize)
+            {
+                entry.action = entry.action.toggle();
+                let action = entry.action;
+                persist_worktree_rule_state(
+                    active_project,
+                    scope_index,
+                    &app.project_settings_state,
+                );
+                app.status = super::StatusMessage::success(format!(
+                    "Worktree rule action set to \"{}\".",
+                    action.display_name()
+                ));
+            }
+        }
         ProjectSettingsFocus::ChangelogHidePrMessages => {
             let next = !app.project_settings_state.changelog_hide_pr_messages;
             app.project_settings_state.changelog_hide_pr_messages = next;
@@ -2558,6 +2675,7 @@ pub(crate) fn persist_project_settings_inputs(app: &mut App) -> Result<()> {
     }
     active_project.alias = alias;
     persist_alias_state_to_project(active_project, scope_index, &app.project_settings_state);
+    persist_worktree_rule_state(active_project, scope_index, &app.project_settings_state);
     active_project.set_changelog_path_for_scope(scope_index, changelog_path);
     let release_now = active_project.release_now_for_scope_mut(scope_index);
     release_now.general_script = normalize_non_root_path(&general_script, repo_root);

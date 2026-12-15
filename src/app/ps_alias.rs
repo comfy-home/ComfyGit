@@ -23,7 +23,6 @@ use crate::{
 use super::{
     App, BROWSE_BUTTON_WIDTH, FORM_LABEL_WIDTH, HitAction, HitTarget, normalize_path_for_repo_root,
     project_settings::{ProjectSettingsFocus, ProjectSettingsRow, ProjectSettingsState},
-    visible_field_width,
 };
 
 const ALIAS_ADD_BUTTON_WIDTH: u16 = 22;
@@ -230,7 +229,7 @@ fn render_alias_custom_row(
     };
     let value = entry
         .path
-        .display_line_with_width(path_focused, visible_field_width(row[1].width, false));
+        .display_line_with_width(path_focused, inner_field_width(row[1].width));
     frame.render_widget(Paragraph::new(value).block(block), field_area);
 
     let browse_area = center_vertically(row[3], area.height.min(3));
@@ -324,7 +323,7 @@ fn render_alias_custom_draft_row(
     let value = app
         .project_settings_state
         .alias_custom_draft_name
-        .display_line_with_width(name_focused, visible_field_width(row[1].width, false));
+        .display_line_with_width(name_focused, inner_field_width(row[1].width));
     frame.render_widget(Paragraph::new(value).block(block), field_area);
 
     let confirm_area = center_vertically(row[3], area.height.min(3));
@@ -478,6 +477,12 @@ fn normalize_alias_path(value: &str, repo_root: &str) -> String {
         return normalize_path_for_repo_root(&stripped, repo_root);
     }
     converted
+}
+
+/// Inner width of a bordered field cell (unlike `visible_field_width`, which
+/// additionally subtracts a form-label column these cells don't have).
+fn inner_field_width(cell_width: u16) -> usize {
+    cell_width.saturating_sub(2).max(1) as usize
 }
 
 fn control_inset(area: Rect) -> Rect {
